@@ -71,3 +71,25 @@ and k6 costs are a large share of each request.
 The current launch figures are 9 ms for Snails, 1,008 ms for the three-thread
 Rails default, and 1,033 ms for the cluster; idle memory is 13.9, 94.6, and
 163.0 MiB. Launch differs by about 110×. Image sizes are 138 MiB and 467 MiB.
+
+## Tracing run
+
+`bin/bench-tracing` measures `GET /up` with tracing off and on. It builds a
+temporary copy of the micro app against the core checkout named by `--core` or
+`SNAILS_DIR`, so the committed micro image stays on its release pin.
+
+```sh
+SNAILS_DIR=<snails checkout> bin/bench-tracing --vus 32 --duration 10s --repeat 3
+```
+
+The `on-01` and `on-10` targets use sample rates 0.1 and 1.0 with a local no-op
+transport: the run covers span creation, sampling, the buffer, and the scheduler
+handoff. It does not cover an external OTLP receiver.
+
+The `results/micro/20261128T084243Z-tracing` run measured, at 32 VUs and three
+10-second rounds, off at 40,742 RPS / p95 1.712 ms, on 0.1 at 35,554 RPS /
+p95 2.035 ms, and on 1.0 at 30,401 RPS / p95 2.364 ms. The off median is within
+noise of the rc.2 off run (`results/micro/20261128T084526Z`: 39,416 RPS /
+p95 1.79 ms). RSS after each round was about 40 MiB off and 42–46 MiB on; the
+image is 142 MiB. Treat the on percentages as this host's range, not a
+cross-host constant.

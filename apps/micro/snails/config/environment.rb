@@ -60,6 +60,25 @@ Snails.logger.level = log_level.to_sym if !log_level.nil? && log_level.length > 
 #     token: ENV.fetch("OTLP_TOKEN")
 #   )
 
+# Tracing — the benchmark's tracing profile. The normal image leaves it off;
+# `SNAILS_TRACE_MODE=buffer` (the tracing benchmark) turns spans on and uses a
+# local no-op transport so the measurement covers span creation and buffering,
+# not an external OTLP receiver.
+trace_mode = ENV["SNAILS_TRACE_MODE"].to_s
+if !trace_mode.empty? && Snails.respond_to?(:tracer)
+  class BenchTraceTransport
+    def deliver(spans)
+    end
+
+    def after_fork
+    end
+  end
+
+  Snails.tracer.transport = BenchTraceTransport.new
+  rate = ENV["SNAILS_TRACE_SAMPLE_RATE"].to_s
+  Snails.tracer.sample_rate = rate.empty? ? 1.0 : rate.to_f
+end
+
 # Job queue — in-process by default; any class with the adapter interface
 # can be selected here (`snails-core/active_job/base.rb`).
 ActiveJob.queue_adapter = ActiveJob::ProcessQueue

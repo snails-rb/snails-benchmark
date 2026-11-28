@@ -1,0 +1,204 @@
+#!/bin/bash
+# Measure GET /up with tracing off and on. The on profiles use a local no-op
+# transport, so the number covers span creation, sampling, the buffer, and the
+# scheduler handoff; an external OTLP receiver is outside this run.
+#
+# The app is built from a temporary copy of the micro app against the current
+# core checkout. This keeps the committed micro app pinned to its release while
+# the tracing run measures the checkout under test.
+#
+# Usage: bin/bench-tracing [options]
+#
+#   --core DIR       core checkout (default: SNAILS_DIR, then snails on PATH)
+#   --vus N          one concurrency level (default: 32)
+#   --duration SEC   seconds per measurement (default: 10s)
+#   --repeat N       rounds over every target (default: 3)
+#   --server-cpus S  coreset for the app (default: all but load)
+#   --load-cpus S    coreset for k6 (default: hardware threads 0-3)
+#   --out DIR        result directory (default: results/micro/<UTC>-tracing)
+#   --build-only     build the image and stop
+#
+# Exit: 0 when every measurement ran and no request failed; 1 otherwise.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="${OUT:-}"
+CORE="${SNAILS_DIR:-}"
+VUS=32
+DURATION="10s"
+REPEAT=3
+BUILD_ONLY=0
+SOURCE_APP="$ROOT/apps/micro/snails"
+WORK="$ROOT/build/tracing-app"
+IMAGE="snails-tracing:bench"
+
+usage() {
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
+while (($#)); do
+  case "$1" in
+    --core) CORE="${2:?--core needs a directory}"; shift 2 ;;
+    --vus) VUS="${2:?--vus needs a number}"; shift 2 ;;
+    --duration) DURATION="${2:?--duration needs a value}"; shift 2 ;;
+    --repeat) REPEAT="${2:?--repeat needs a number}"; shift 2 ;;
+    --server-cpus) SERVER_CPUS="${2:?}"; shift 2 ;;
+    --load-cpus) LOAD_CPUS="${2:?}"; shift 2 ;;
+    --out) OUT="${2:?--out needs a path}"; shift 2 ;;
+    --build-only) BUILD_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "bin/bench-tracing: unknown argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+for cmd in docker jq curl taskset git; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "bin/bench-tracing: $cmd is required" >&2; exit 1; }
+done
+if [[ -z $CORE ]]; then
+  CORE="$(dirname "$(dirname "$(command -v snails 2>/dev/null || true)")")"
+fi
+[[ -d $CORE/runtime && -f $CORE/pins.toml ]] || {
+  echo "bin/bench-tracing: set --core or SNAILS_DIR to a snails checkout" >&2
+  exit 1
+}
+CORE="$(cd "$CORE" && pwd)"
+SNALS_REV="$(git -C "$CORE" rev-parse HEAD)"
+SPINEL_REV="$(sed -n 's/^SPINEL_REV="\(.*\)"/\1/p' "$CORE/pins.toml")"
+[[ -n $SPINEL_REV ]] || { echo "bin/bench-tracing: cannot read SPINEL_REV from $CORE/pins.toml" >&2; exit 1; }
+
+TOTAL_CPUS="$(nproc)"
+(( TOTAL_CPUS >= 8 )) || { echo "bin/bench-tracing: needs at least 8 cores" >&2; exit 1; }
+LOAD_CPUS="${LOAD_CPUS:-0-3}"
+SERVER_CPUS="${SERVER_CPUS:-4-$((TOTAL_CPUS - 1))}"
+OUT="${OUT:-$ROOT/results/micro/$(date -u +%Y%m%dT%H%M%SZ)-tracing}"
+DURATION_S="${DURATION%s}"
+[[ $DURATION_S =~ ^[0-9]+$ ]] || { echo "bin/bench-tracing: --duration must be whole seconds" >&2; exit 2; }
+
+# Keep the temporary app outside the committed app tree; sync replaces its
+# snails-core/ and .spinel/ from the checkout below.
+rm -rf "$WORK"
+mkdir -p "$WORK"
+for part in app config gen main.rb Dockerfile spin.toml bin db deploy harness .dockerignore; do
+  cp -a "$SOURCE_APP/$part" "$WORK/"
+done
+cat > "$WORK/pins.toml" <<TOML
+SPINEL_REV="$SPINEL_REV"
+SNALS_REV="$SNALS_REV"
+SNALS_SOURCE="checkout"
+APP_NAME="snails"
+TOML
+
+echo "[tracing] core $SNALS_REV, spinel $SPINEL_REV"
+echo "[tracing] building $IMAGE"
+( cd "$WORK" && SNAILS_DIR="$CORE" IMAGE="snails-tracing" bin/build-image --tag bench >/dev/null )
+if (( BUILD_ONLY )); then
+  echo "[tracing] built $IMAGE"
+  exit 0
+fi
+
+mkdir -p "$OUT/raw"
+
+declare -A PORTS=(
+  [off]=18101
+  [on-01]=18102
+  [on-10]=18103
+)
+declare -A MODES=(
+  [off]=""
+  [on-01]="0.1"
+  [on-10]="1.0"
+)
+TARGETS="off,on-01,on-10"
+
+start_target() {
+  local target="$1" port="${PORTS[$1]:-}"
+  local rate="${MODES[$1]:-}"
+  [[ -n $port ]] || { echo "bin/bench-tracing: unknown target: $target" >&2; return 1; }
+  docker rm -f "bench-tracing-$target" >/dev/null 2>&1 || true
+  local env_args=(-e "SNAILS_LOG_LEVEL=fatal")
+  if [[ -n $rate ]]; then
+    env_args+=(-e "SNAILS_TRACE_MODE=buffer" -e "SNAILS_TRACE_SAMPLE_RATE=$rate")
+  fi
+  docker run -d --name "bench-tracing-$target" --cpuset-cpus "$SERVER_CPUS" \
+    "${env_args[@]}" -p "127.0.0.1:$port:3000" "$IMAGE" >/dev/null
+  local i
+  for ((i = 0; i < 90; i++)); do
+    if curl -fsS "http://127.0.0.1:$port/up" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ -z $(docker ps --filter "name=^bench-tracing-$target$" --format '{{.Names}}') ]]; then
+      return 1
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+stop_target() {
+  docker rm -f "bench-tracing-$1" >/dev/null 2>&1 || true
+}
+
+run_k6() {
+  local port="$1" vus="$2" label="$3"
+  local export="$OUT/raw/$label.json"
+  taskset -c "$LOAD_CPUS" mise exec k6@2.3.0 -- k6 run \
+    -e VUS="$vus" -e DURATION="$DURATION" -e URL="http://127.0.0.1:$port/up" \
+    --quiet --no-color --summary-mode compact \
+    --summary-export "$export" "$ROOT/harness/up.js" >"$OUT/raw/$label.log" 2>&1
+}
+
+message_mib() {
+  local bytes="$1"
+  awk -v b="$bytes" 'BEGIN { printf "%.1f", b / 1048576 }'
+}
+
+printf 'target\tvus\tround\trps\tp50_ms\tp95_ms\tp99_ms\tfailed_pct\trss_mib\n' >"$OUT/summary.tsv"
+{
+  printf 'suite\tscenario\tduration\trounds\tvus\ttargets\tserver_cpus\tload_cpus\tcore_rev\tspinel_rev\n'
+  printf 'micro\tGET /up tracing\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$DURATION" "$REPEAT" "$VUS" "$TARGETS" "$SERVER_CPUS" "$LOAD_CPUS" "$SNALS_REV" "$SPINEL_REV"
+} >"$OUT/run.tsv"
+
+RUNNING=()
+cleanup() {
+  for t in "${RUNNING[@]:-}"; do
+    [[ -n $t ]] && stop_target "$t"
+  done
+}
+trap cleanup EXIT
+
+for target in off on-01 on-10; do
+  start_target "$target" || {
+    echo "[tracing] $target did not become ready" >&2
+    docker logs "bench-tracing-$target" 2>&1 | tail -10 >&2 || true
+    exit 1
+  }
+  RUNNING+=("$target")
+  run_k6 "${PORTS[$target]}" 8 "warmup-$target" || true
+done
+
+fail=0
+for ((round = 1; round <= REPEAT; round++)); do
+  for target in off on-01 on-10; do
+    run_k6 "${PORTS[$target]}" "$VUS" "round-$round-$target"
+    export="$OUT/raw/round-$round-$target.json"
+    rps="$(jq -r '.metrics.http_reqs.rate' "$export")"
+    p50="$(jq -r '.metrics.http_req_duration["p(50)"]' "$export")"
+    p95="$(jq -r '.metrics.http_req_duration["p(95)"]' "$export")"
+    p99="$(jq -r '.metrics.http_req_duration["p(99)"]' "$export")"
+    failed="$(jq -r '(.metrics.http_req_failed.rate // 0) * 100' "$export")"
+    bytes="$(docker exec "bench-tracing-$target" sh -c 'cat /sys/fs/cgroup/memory.current' 2>/dev/null || echo 0)"
+    rss="$(message_mib "$bytes")"
+    printf '%s\t%s\t%s\t%.1f\t%.3f\t%.3f\t%.3f\t%.3f\t%s\n' \
+      "$target" "$VUS" "$round" "$rps" "$p50" "$p95" "$p99" "$failed" "$rss" >>"$OUT/summary.tsv"
+    if awk -v f="$failed" 'BEGIN { exit !(f > 0) }'; then
+      fail=1
+    fi
+  done
+done
+
+size="$(docker image inspect --format '{{.Size}}' "$IMAGE")"
+printf 'image\timage_mib\tcore_rev\tspinel_rev\n%s\t%s\t%s\t%s\n' \
+  "$IMAGE" "$(message_mib "$size")" "$SNALS_REV" "$SPINEL_REV" >"$OUT/build.tsv"
+cat "$OUT/summary.tsv"
+exit "$fail"

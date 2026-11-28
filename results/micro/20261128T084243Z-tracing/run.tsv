@@ -1,0 +1,2 @@
+suite	scenario	duration	rounds	vus	targets	server_cpus	load_cpus	core_rev	spinel_rev
+micro	GET /up tracing	10s	3	32	off,on-01,on-10	4-15	0-3	ee211a11376365610ecca83b2c0c7df3159ccc8d	2669f3fec
