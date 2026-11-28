@@ -1,0 +1,2 @@
+suite	duration	rounds	vus	targets	server_cpus	load_cpus
+micro	10s	3	32	snails-no-logging	4-15	0-3
