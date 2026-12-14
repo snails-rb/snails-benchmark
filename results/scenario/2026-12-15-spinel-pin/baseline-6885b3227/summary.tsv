@@ -1,0 +1,4 @@
+target	vus	round	rps	p50_ms	p95_ms	p99_ms	failed_pct	peak_mib
+snails	32	1	28969.9	0.95	2.03	3.00	0.00	61
+snails	32	2	28850.1	0.96	2.02	2.96	0.00	66
+snails	32	3	29011.7	0.96	2.00	2.91	0.00	65
